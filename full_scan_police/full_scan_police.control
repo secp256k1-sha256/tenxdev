@@ -1,5 +1,7 @@
 # full_scan_police.control
 comment = 'Track top sequential scans and generate offender reports'
-default_version = '1.0'
+default_version = '1.1'
 relocatable = false
 schema = full_scan_police
+requires = 'pg_stat_statements, pg_cron'
+no_relocate = 'pg_stat_statements'

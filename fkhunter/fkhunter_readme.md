@@ -8,11 +8,19 @@ Ideal use case would be in non-production environment to prevent developers from
 
 
 
+What counts as an indexed foreign key
+- The check is done on the exact table the foreign key is added to (schema-aware, quoted names included).
+- The index must be valid, not partial, not an expression index, and its leading key columns must be exactly the foreign key columns, in any order. For FK (a, b), an index on (b, a, extra) qualifies; (a), (a, extra, b) and (a) INCLUDE (b) do not.
+- For a partitioned table the index must exist on the partitioned parent.
+- A column-level REFERENCES clause (in CREATE TABLE or ALTER TABLE ... ADD COLUMN) is accepted when the same statement gives the column an index, for example UNIQUE. A table-level FOREIGN KEY inside CREATE TABLE is still rejected.
+
+
 Pre-requisite 
 ```
 ***Install PostgreSQL and Development Tools, initdb, start Postgres and check pg_config is correct ***
 sudo apt update
 sudo apt install -y postgresql-17 postgresql-server-dev-17 build-essential
+***Supported: PostgreSQL 17, 18 and 19. Replace 17 with your major version***
 ```
 
 Installation
@@ -23,9 +31,13 @@ cd fkhunter
 ***Make and Install the Extension***
 sudo make
 sudo make install
+***With several PostgreSQL versions installed, pick one explicitly and rebuild per major version***
+***sudo make clean && sudo make PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config install***
 
 ***Add to shared_preload_libraries***
 alter system set shared_preload_libraries=fkhunter;
+***This replaces the current value. To keep libraries that are already preloaded, list them all***
+***alter system set shared_preload_libraries = 'pg_stat_statements', 'fkhunter';***
 
 ***Restart PostgreSQL service and create your new extension***
 sudo systemctl restart postgresql.service

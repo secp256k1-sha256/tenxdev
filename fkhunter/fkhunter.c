@@ -1,14 +1,15 @@
 #include "postgres.h"
-#include "commands/defrem.h"
-#include "commands/event_trigger.h"
-#include "nodes/makefuncs.h"
+#include "access/genam.h"
+#include "access/table.h"
+#include "access/xact.h"
+#include "catalog/pg_index.h"
+#include "commands/tablecmds.h"
 #include "nodes/parsenodes.h"
 #include "tcop/utility.h"
 #include "utils/elog.h"
-#include "catalog/namespace.h"
-#include "catalog/pg_class.h"
-#include "executor/spi.h"
-#include "utils/builtins.h"  
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/relcache.h"
 
 PG_MODULE_MAGIC;
 
@@ -17,12 +18,36 @@ void _PG_fini(void);
 
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 
-static bool column_has_index(char *tabname, char *colname);
+static bool fk_columns_have_index(Oid relid, List *colnames);
+static bool is_fk_constraint(Node *node);
+static bool column_def_has_fk(Node *node);
 static void fkhunter_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
                                    bool readOnlyTree,
                                    ProcessUtilityContext context, ParamListInfo params,
                                    QueryEnvironment *queryEnv, DestReceiver *dest,
                                    QueryCompletion *qc);
+
+static bool is_fk_constraint(Node *node)
+{
+    return node != NULL && IsA(node, Constraint) &&
+           ((Constraint *) node)->contype == CONSTR_FOREIGN;
+}
+
+/* True for a column definition that carries an inline REFERENCES clause */
+static bool column_def_has_fk(Node *node)
+{
+    ListCell   *lc;
+
+    if (node == NULL || !IsA(node, ColumnDef))
+        return false;
+
+    foreach(lc, ((ColumnDef *) node)->constraints)
+    {
+        if (is_fk_constraint((Node *) lfirst(lc)))
+            return true;
+    }
+    return false;
+}
 
 static void fkhunter_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
                                    bool readOnlyTree,
@@ -31,6 +56,8 @@ static void fkhunter_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
                                    DestReceiver *dest, QueryCompletion *qc) 
 {
     Node       *parsetree = pstmt->utilityStmt;
+    Oid         relid = InvalidOid;
+    List       *added_fk_cols = NIL;    /* ADD COLUMN ... REFERENCES, checked after execution */
 
     if (IsA(parsetree, AlterTableStmt) || IsA(parsetree, CreateStmt))
     {
@@ -39,20 +66,49 @@ static void fkhunter_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
         if (IsA(parsetree, AlterTableStmt))
         {
             AlterTableStmt *atstmt = (AlterTableStmt *)parsetree;
+            bool        adds_fk = false;
+
             foreach(cell, atstmt->cmds)
             {
                 AlterTableCmd *cmd = (AlterTableCmd *) lfirst(cell);
-                if (cmd->subtype == AT_AddConstraint && IsA(cmd->def, Constraint))
+
+                if ((cmd->subtype == AT_AddConstraint && is_fk_constraint(cmd->def)) ||
+                    (cmd->subtype == AT_AddColumn && column_def_has_fk(cmd->def)))
                 {
-                    Constraint *constraint = (Constraint *) cmd->def;
-                    if (constraint->contype == CONSTR_FOREIGN)
+                    adds_fk = true;
+                    break;
+                }
+            }
+
+            /* Resolve and lock the child once, the same way core does */
+            if (adds_fk)
+                relid = AlterTableLookupRelation(atstmt, AlterTableGetLockLevel(atstmt->cmds));
+
+            /* InvalidOid here means IF EXISTS on a missing table: nothing to check */
+            if (OidIsValid(relid))
+            {
+                foreach(cell, atstmt->cmds)
+                {
+                    AlterTableCmd *cmd = (AlterTableCmd *) lfirst(cell);
+
+                    if (cmd->subtype == AT_AddConstraint && is_fk_constraint(cmd->def))
                     {
-                        char *fk_table = atstmt->relation->relname;
-                        char *fk_col = strVal(linitial(constraint->fk_attrs));
-                        if (!column_has_index(fk_table, fk_col))
+                        Constraint *constraint = (Constraint *) cmd->def;
+
+                        if (!fk_columns_have_index(relid, constraint->fk_attrs))
                         {
                             elog(ERROR, "Foreign Key creation on an unindexed column is not allowed.");
                         }
+                    }
+                    else if (cmd->subtype == AT_AddColumn && column_def_has_fk(cmd->def))
+                    {
+                        char *colname = ((ColumnDef *) cmd->def)->colname;
+
+                        /* ADD COLUMN IF NOT EXISTS on an existing column is a no-op */
+                        if (cmd->missing_ok && get_attnum(relid, colname) != InvalidAttrNumber)
+                            continue;
+
+                        added_fk_cols = lappend(added_fk_cols, makeString(pstrdup(colname)));
                     }
                 }
             }
@@ -82,38 +138,102 @@ static void fkhunter_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
     {
         standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
     }
+
+    /* The new column (and any UNIQUE index added with it) exists only now */
+    if (added_fk_cols != NIL)
+    {
+        ListCell   *cell;
+
+        CommandCounterIncrement();
+
+        foreach(cell, added_fk_cols)
+        {
+            if (!fk_columns_have_index(relid, list_make1(lfirst(cell))))
+            {
+                elog(ERROR, "Foreign Key creation on an unindexed column is not allowed.");
+            }
+        }
+    }
 }
 
-static bool column_has_index(char *tabname, char *colname)
+/*
+ * Does a valid, non-partial, non-expression index lead with exactly the
+ * given referencing columns (in any order)?  The caller holds a lock on relid.
+ */
+static bool fk_columns_have_index(Oid relid, List *colnames)
 {
-    bool result = false;
-    const char *query = 
-        "SELECT EXISTS ("
-        "   SELECT 1 "
-        "   FROM pg_class t "
-        "   JOIN pg_index ix ON t.oid = ix.indrelid "
-        "   JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ix.indkey[0] "
-        "   WHERE t.relkind = 'r' AND t.relname = $1 AND a.attname = $2 AND ix.indpred IS NULL AND ix.indexprs IS NULL "
-        ")";
-    
-    Oid argtypes[2] = {TEXTOID, TEXTOID};  
-    Datum args[2];
-    int ret;
+    AttrNumber  fkattrs[INDEX_MAX_KEYS];
+    int         nfk = 0;
+    bool        result = false;
+    Relation    child;
+    List       *indexoids;
+    ListCell   *lc;
 
-    SPI_connect();
-    
-    args[0] = CStringGetTextDatum(tabname);
-    args[1] = CStringGetTextDatum(colname);
-    ret = SPI_execute_with_args(query, 2, argtypes, args, NULL, true, 0);
+    if (colnames == NIL)
+        return false;
 
-    if (ret == SPI_OK_SELECT && SPI_processed > 0)
+    foreach(lc, colnames)
     {
-        bool isnull;
-        Datum exists = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
-        result = DatumGetBool(exists);
+        char       *colname = strVal(lfirst(lc));
+        AttrNumber  attnum = get_attnum(relid, colname);
+
+        if (attnum <= 0)
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_COLUMN),
+                     errmsg("column \"%s\" referenced in foreign key constraint does not exist",
+                            colname)));
+        if (nfk >= INDEX_MAX_KEYS)
+            ereport(ERROR,
+                    (errcode(ERRCODE_TOO_MANY_COLUMNS),
+                     errmsg("cannot have more than %d keys in a foreign key",
+                            INDEX_MAX_KEYS)));
+        fkattrs[nfk++] = attnum;
     }
 
-    SPI_finish();
+    child = table_open(relid, NoLock);
+    indexoids = RelationGetIndexList(child);
+
+    foreach(lc, indexoids)
+    {
+        Relation    idx = index_open(lfirst_oid(lc), AccessShareLock);
+        Form_pg_index ix = idx->rd_index;
+
+        if (ix->indisvalid && ix->indisready && ix->indislive &&
+            ix->indnkeyatts >= nfk &&
+            RelationGetIndexPredicate(idx) == NIL &&
+            RelationGetIndexExpressions(idx) == NIL)
+        {
+            bool        used[INDEX_MAX_KEYS] = {false};
+            int         matched = 0;
+            int         i;
+
+            /* The first nfk index keys must be the FK columns, each used once */
+            for (i = 0; i < nfk; i++)
+            {
+                int         j;
+
+                for (j = 0; j < nfk; j++)
+                {
+                    if (!used[j] && ix->indkey.values[i] == fkattrs[j])
+                    {
+                        used[j] = true;
+                        matched++;
+                        break;
+                    }
+                }
+            }
+            result = (matched == nfk);
+        }
+
+        index_close(idx, AccessShareLock);
+
+        if (result)
+            break;
+    }
+
+    list_free(indexoids);
+    table_close(child, NoLock);
+
     return result;
 }
 
