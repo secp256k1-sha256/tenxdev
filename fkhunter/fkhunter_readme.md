@@ -12,6 +12,7 @@ What counts as an indexed foreign key
 - The check is done on the exact table the foreign key is added to (schema-aware, quoted names included).
 - The index must be valid, not partial, not an expression index, and its leading key columns must be exactly the foreign key columns, in any order. For FK (a, b), an index on (b, a, extra) qualifies; (a), (a, extra, b) and (a) INCLUDE (b) do not.
 - For a partitioned table the index must exist on the partitioned parent.
+- Temporary and unlogged tables are exempt from all checks.
 - A column-level REFERENCES clause (in CREATE TABLE or ALTER TABLE ... ADD COLUMN) is accepted when the same statement gives the column an index, for example UNIQUE. A table-level FOREIGN KEY inside CREATE TABLE is still rejected.
 
 

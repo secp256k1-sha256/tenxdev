@@ -2,6 +2,8 @@
 #include "access/genam.h"
 #include "access/table.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
 #include "commands/tablecmds.h"
 #include "nodes/parsenodes.h"
@@ -84,6 +86,10 @@ static void fkhunter_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
             if (adds_fk)
                 relid = AlterTableLookupRelation(atstmt, AlterTableGetLockLevel(atstmt->cmds));
 
+            /* Temporary and unlogged tables are exempt */
+            if (OidIsValid(relid) && get_rel_persistence(relid) != RELPERSISTENCE_PERMANENT)
+                relid = InvalidOid;
+
             /* InvalidOid here means IF EXISTS on a missing table: nothing to check */
             if (OidIsValid(relid))
             {
@@ -121,7 +127,14 @@ static void fkhunter_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
                 if (IsA(lfirst(cell), Constraint))
                 {
                     Constraint *constraint = (Constraint *) lfirst(cell);
-                    if (constraint->contype == CONSTR_FOREIGN)
+
+                    /*
+                     * Temporary and unlogged tables are exempt.  A table is also
+                     * temporary when its creation schema resolves to pg_temp.
+                     */
+                    if (constraint->contype == CONSTR_FOREIGN &&
+                        cstmt->relation->relpersistence == RELPERSISTENCE_PERMANENT &&
+                        !isTempNamespace(RangeVarGetCreationNamespace(cstmt->relation)))
                     {
                         elog(ERROR, "Foreign Key creation is not allowed, first create table without FK then create indexes on FK column and use alter statement to add FK.");
                     }

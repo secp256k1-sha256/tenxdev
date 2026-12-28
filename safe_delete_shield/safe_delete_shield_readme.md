@@ -2,6 +2,8 @@ Safe Delete Shield: Intercepts DELETEs without WHERE clauses to protect data fro
 
 A DELETE without WHERE inside a WITH clause (data-modifying CTE) is blocked as well.
 
+Temporary and unlogged tables are exempt.
+
 PS: Truncates are not protected as we aim to prevent only accidental or an ORM spawned unintentional deletion of data.
 
 

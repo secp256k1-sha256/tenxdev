@@ -2,6 +2,9 @@
 #include "tcop/utility.h"
 #include "commands/event_trigger.h"
 #include "commands/defrem.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
+#include "utils/lsyscache.h"
 #include "parser/parse_node.h"
 #include "utils/elog.h"
 #include <ctype.h>
@@ -26,6 +29,7 @@ static void enforce_concurrent_indexes(
     QueryCompletion *completion);
 
 static bool requests_concurrency(Node *stmt);
+static bool targets_volatile_relation(Node *stmt);
 static bool is_index_operation(PlannedStmt *pstmt);
 static bool is_table_creation_context(ProcessUtilityContext context);
 
@@ -61,6 +65,34 @@ static bool requests_concurrency(Node *stmt)
             concurrent = defGetBoolean(opt);
     }
     return concurrent;
+}
+
+/* Temporary and unlogged tables are exempt */
+static bool targets_volatile_relation(Node *stmt)
+{
+    RangeVar *rv;
+    Oid relid;
+
+    if (IsA(stmt, IndexStmt))
+        rv = ((IndexStmt *) stmt)->relation;
+    else
+    {
+        ReindexStmt *reindex = (ReindexStmt *) stmt;
+
+        /* REINDEX SCHEMA on this session's own temporary schema */
+        if (reindex->kind == REINDEX_OBJECT_SCHEMA)
+            return reindex->name != NULL &&
+                   isTempNamespace(get_namespace_oid(reindex->name, true));
+
+        rv = reindex->relation;
+    }
+
+    /* REINDEX DATABASE / SYSTEM name no single relation */
+    if (rv == NULL)
+        return false;
+
+    relid = RangeVarGetRelid(rv, NoLock, true);
+    return OidIsValid(relid) && get_rel_persistence(relid) != RELPERSISTENCE_PERMANENT;
 }
 
 /* Utility function to check if the statement is for index creation or reindexing */
@@ -117,7 +149,8 @@ static void enforce_concurrent_indexes(
     if (is_index_operation(pstmt))
     {
         /* Check for CONCURRENTLY in the parsed statement */
-        if (!requests_concurrency(pstmt->utilityStmt))
+        if (!requests_concurrency(pstmt->utilityStmt) &&
+            !targets_volatile_relation(pstmt->utilityStmt))
         {
             ereport(ERROR,
                     (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),

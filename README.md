@@ -8,5 +8,11 @@ Concurrent Enforcer: Ensures production indexes are always built concurrently, s
 Full Scan Police: Generates a daily HTML report highlighting the top 10 large tables with sequential scans.
 ```
 
+Temporary and unlogged tables
+
+FK Hunter, Safe Delete Shield and Concurrent Enforcer do not restrict temporary (TEMP / TEMPORARY) or unlogged tables, since their data is volatile by design. Full Scan Police never reports temporary tables; unlogged tables are still reported.
+
+Supported PostgreSQL versions: 17, 18 and 19.
+
 License
 This project is licensed under the MIT License.

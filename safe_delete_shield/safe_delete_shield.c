@@ -2,6 +2,9 @@
 #include "optimizer/planner.h" /* For planner_hook and Query */
 #include "executor/spi.h"
 #include "nodes/parsenodes.h"
+#include "catalog/pg_class.h"
+#include "parser/parsetree.h"
+#include "utils/lsyscache.h"
 #include "utils/elog.h"
 
 PG_MODULE_MAGIC;
@@ -35,6 +38,19 @@ void _PG_fini(void)
     planner_hook = prev_planner_hook;
 }
 
+/* Temporary and unlogged tables are exempt: their data is volatile by design */
+static bool deletes_from_volatile_table(const Query *q)
+{
+    RangeTblEntry *rte;
+
+    if (q->resultRelation <= 0)
+        return false;
+
+    rte = rt_fetch(q->resultRelation, q->rtable);
+    return rte->rtekind == RTE_RELATION &&
+           get_rel_persistence(rte->relid) != RELPERSISTENCE_PERMANENT;
+}
+
 /* Reject a DELETE that has no WHERE clause */
 static void check_delete(const Query *q)
 {
@@ -42,7 +58,7 @@ static void check_delete(const Query *q)
     if (q->commandType == CMD_DELETE)
     {
         /* Check if the WHERE clause is missing */
-        if (!q->jointree || !q->jointree->quals)
+        if ((!q->jointree || !q->jointree->quals) && !deletes_from_volatile_table(q))
         {
             ereport(ERROR,
                     (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),

@@ -4,7 +4,7 @@ How many incidents have occurred because someone forgot to include the CONCURREN
 
 The concurrent_enforcer extension helps you avoid lock-related issues on critical production databases by implementing stricter control. It ensures that all index creation and reindexing operations use the CONCURRENTLY keyword, safeguarding your deployments and minimizing downtime.
 
-The check reads the parsed statement, so CONCURRENTLY in a comment does not count and REINDEX (CONCURRENTLY false) is rejected. Indexes created implicitly by CREATE TABLE (PRIMARY KEY, UNIQUE) are exempt.
+The check reads the parsed statement, so CONCURRENTLY in a comment does not count and REINDEX (CONCURRENTLY false) is rejected. Indexes created implicitly by CREATE TABLE (PRIMARY KEY, UNIQUE) are exempt. Temporary and unlogged tables are exempt too.
 
 Demo
 ![Screenshot 2024-11-16 132408](https://github.com/user-attachments/assets/7e7d57ae-724c-4f20-a446-d66e061fd0eb)
