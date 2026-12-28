@@ -12,7 +12,16 @@ void _PG_fini(void);
 
 static planner_hook_type prev_planner_hook = NULL;
 
-static PlannedStmt *safe_delete_shield_planner(Query *parse, const char *query_string, int cursorOptions, ParamListInfo boundParams);
+/* PG19 added ExplainState *es to the planner hook */
+#if PG_VERSION_NUM >= 190000
+#define SDS_ES_PARAM , ExplainState *es
+#define SDS_ES_ARG , es
+#else
+#define SDS_ES_PARAM
+#define SDS_ES_ARG
+#endif
+
+static PlannedStmt *safe_delete_shield_planner(Query *parse, const char *query_string, int cursorOptions, ParamListInfo boundParams SDS_ES_PARAM);
 
 /* Module initialization */
 void _PG_init(void)
@@ -26,24 +35,41 @@ void _PG_fini(void)
     planner_hook = prev_planner_hook;
 }
 
-/* Planner hook to enforce WHERE clause on DELETE */
-static PlannedStmt *safe_delete_shield_planner(Query *parse, const char *query_string, int cursorOptions, ParamListInfo boundParams)
+/* Reject a DELETE that has no WHERE clause */
+static void check_delete(const Query *q)
 {
     /* Intercept DELETE statements */
-    if (parse->commandType == CMD_DELETE)
+    if (q->commandType == CMD_DELETE)
     {
         /* Check if the WHERE clause is missing */
-        if (parse->jointree->quals == NULL)
+        if (!q->jointree || !q->jointree->quals)
         {
             ereport(ERROR,
                     (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                      errmsg("Deleting the entire table is not allowed in this database. Please use a WHERE clause.")));
         }
     }
+}
+
+/* Planner hook to enforce WHERE clause on DELETE */
+static PlannedStmt *safe_delete_shield_planner(Query *parse, const char *query_string, int cursorOptions, ParamListInfo boundParams SDS_ES_PARAM)
+{
+    ListCell *lc;
+
+    check_delete(parse);
+
+    /* Data-modifying CTEs are planned without another planner_hook call */
+    foreach(lc, parse->cteList)
+    {
+        CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+        if (cte->ctequery && IsA(cte->ctequery, Query))
+            check_delete((Query *) cte->ctequery);
+    }
 
     /* Call the previous planner hook or the standard planner */
     if (prev_planner_hook)
-        return prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+        return prev_planner_hook(parse, query_string, cursorOptions, boundParams SDS_ES_ARG);
     else
-        return standard_planner(parse, query_string, cursorOptions, boundParams);
+        return standard_planner(parse, query_string, cursorOptions, boundParams SDS_ES_ARG);
 }

@@ -25,7 +25,7 @@ static void enforce_concurrent_indexes(
     DestReceiver *dest,
     QueryCompletion *completion);
 
-static bool contains_concurrently(const char *queryString);
+static bool requests_concurrency(Node *stmt);
 static bool is_index_operation(PlannedStmt *pstmt);
 static bool is_table_creation_context(ProcessUtilityContext context);
 
@@ -41,33 +41,26 @@ void _PG_fini(void)
     ProcessUtility_hook = prev_ProcessUtility;
 }
 
-/* Convert a string to uppercase */
-static void to_uppercase(char *dest, const char *src)
+/* Check the parse tree (not the query text) for a concurrent index build */
+static bool requests_concurrency(Node *stmt)
 {
-    while (*src)
+    bool concurrent = false;
+    ListCell *lc;
+
+    if (IsA(stmt, IndexStmt))
+        return ((IndexStmt *) stmt)->concurrent;
+
+    Assert(IsA(stmt, ReindexStmt));
+
+    /* Last option wins, as in ExecReindex() */
+    foreach(lc, ((ReindexStmt *) stmt)->params)
     {
-        *dest = toupper((unsigned char)*src);
-        dest++;
-        src++;
+        DefElem *opt = (DefElem *) lfirst(lc);
+
+        if (strcmp(opt->defname, "concurrently") == 0)
+            concurrent = defGetBoolean(opt);
     }
-    *dest = '\0';
-}
-
-/* Utility function to check if a string contains "CONCURRENTLY" (case insensitive) */
-static bool contains_concurrently(const char *queryString)
-{
-    char *uppercaseQuery;
-    const char *needle = "CONCURRENTLY";
-    bool found;
-
-    uppercaseQuery = palloc(strlen(queryString) + 1);
-    to_uppercase(uppercaseQuery, queryString);
-
-    found = strstr(uppercaseQuery, needle) != NULL;
-
-    pfree(uppercaseQuery);
-
-    return found;
+    return concurrent;
 }
 
 /* Utility function to check if the statement is for index creation or reindexing */
@@ -123,8 +116,8 @@ static void enforce_concurrent_indexes(
     /* Apply enforcement only for explicit index creation or reindexing */
     if (is_index_operation(pstmt))
     {
-        /* Check for CONCURRENTLY in the query string */
-        if (!contains_concurrently(queryString))
+        /* Check for CONCURRENTLY in the parsed statement */
+        if (!requests_concurrency(pstmt->utilityStmt))
         {
             ereport(ERROR,
                     (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
